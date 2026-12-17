@@ -1,21 +1,52 @@
 ﻿import { getUserById } from "../utils/user.js";
 import { ApiError } from "../utils/ApiError.js";
 
+function parseCookies(header = "") {
+  const out = {};
+  for (const part of header.split(";")) {
+    const idx = part.indexOf("=");
+    if (idx === -1) continue;
+    const key = part.slice(0, idx).trim();
+    const val = part.slice(idx + 1).trim();
+    if (!key) continue;
+    out[key] = val;
+  }
+  return out;
+}
+
 function extractToken(req) {
   const header = req.headers.authorization || "";
   if (header.startsWith("Bearer ")) return header.slice(7).trim();
 
-  const cookie = req.headers.cookie || "";
-  // Better Auth may use __Secure- prefix in HTTPS
-  const names = ["__Secure-better-auth.session_token", "better-auth.session_token"];
+  const cookies = parseCookies(req.headers.cookie || "");
+  // Better Auth may use __Secure- prefix in HTTPS and may chunk cookies.
+  const names = [
+    "__Secure-better-auth.session_token",
+    "better-auth.session_token",
+    "__Host-better-auth.session_token",
+  ];
+
   for (const name of names) {
-    const match = cookie.match(new RegExp(`(?:^|;\\s*)${name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}=([^;]+)`));
-    if (match) {
-      const raw = decodeURIComponent(match[1]);
+    const rawValue = cookies[name];
+    if (rawValue) {
+      const raw = decodeURIComponent(rawValue);
       // Better Auth cookie value can be "token.signature"; DB stores token.
-      return raw.split(".")[0];
+      return raw.split(".")[0] || null;
     }
   }
+
+  // Fallback: chunked cookies like better-auth.session_token.0 / .1
+  for (const base of ["__Secure-better-auth.session_token", "better-auth.session_token"]) {
+    const parts = Object.entries(cookies)
+      .filter(([k]) => k === base || k.startsWith(`${base}.`))
+      .sort(([a], [b]) => a.localeCompare(b))
+      .map(([, v]) => v);
+    if (parts.length > 0) {
+      const raw = decodeURIComponent(parts.join(""));
+      return raw.split(".")[0] || null;
+    }
+  }
+
   return null;
 }
 

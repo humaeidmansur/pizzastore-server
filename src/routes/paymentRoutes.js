@@ -35,7 +35,7 @@ router.post("/create-checkout-session", requireAuth, requireRole("vendor"), asyn
     throw new ApiError(400, "You already have an active Premium subscription");
   }
   const stripe = getStripe();
-  const clientUrl = process.env.CLIENT_URL || "http://localhost:3000";
+  const clientUrl = process.env.CLIENT_URL || process.env.NEXT_PUBLIC_APP_URL || "http://localhost:3000";
   const db = getDB();
 
   let customerId = req.user.stripeCustomerId;
@@ -191,3 +191,4 @@ export async function stripeWebhookHandler(req, res) {
 }
 
 export default router;
+

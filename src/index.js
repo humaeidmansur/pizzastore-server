@@ -15,10 +15,21 @@ import { seedIfNeeded } from "./utils/seed.js";
 const app = express();
 const PORT = process.env.PORT || 8000;
 const CLIENT_URL = process.env.CLIENT_URL || "http://localhost:3000";
+const allowedOrigins = Array.from(
+  new Set(
+    [CLIENT_URL, process.env.NEXT_PUBLIC_APP_URL, process.env.BETTER_AUTH_URL, "http://localhost:3000"].filter(Boolean)
+  )
+);
+
+app.set("trust proxy", 1);
 
 app.use(
   cors({
-    origin: CLIENT_URL,
+    origin(origin, callback) {
+      if (!origin) return callback(null, true); // server-to-server / curl
+      if (allowedOrigins.includes(origin)) return callback(null, true);
+      return callback(new Error(`CORS not allowed for origin: ${origin}`));
+    },
     credentials: true,
   })
 );
