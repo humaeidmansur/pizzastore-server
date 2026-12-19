@@ -33,8 +33,19 @@ function mapOrder(o) {
   };
 }
 
+function requireCustomerBuyer(req, res, next) {
+  const role = req.user?.role || "customer";
+  if (role === "vendor") {
+    return next(new ApiError(403, "Vendors cannot purchase pizzas. Use the vendor dashboard to manage menu items and customer orders."));
+  }
+  if (role === "admin") {
+    return next(new ApiError(403, "Admins cannot place customer orders."));
+  }
+  next();
+}
+
 // Customer: place order
-router.post("/", requireAuth, requireRole("customer"), asyncHandler(async (req, res) => {
+router.post("/", requireAuth, requireCustomerBuyer, requireRole("customer"), asyncHandler(async (req, res) => {
   const { items, deliveryAddress, phone, note } = req.body || {};
   requireFields({ deliveryAddress, phone }, ["deliveryAddress", "phone"]);
   if (!Array.isArray(items) || items.length === 0) throw new ApiError(400, "Order items are required");
