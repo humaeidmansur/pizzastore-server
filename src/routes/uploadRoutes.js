@@ -1,36 +1,59 @@
-﻿import { Router } from "express";
+﻿import { randomUUID } from "node:crypto";
+import { Router } from "express";
+import { getCloudinary } from "../config/cloudinary.js";
 import { asyncHandler } from "../utils/asyncHandler.js";
 import { ApiError } from "../utils/ApiError.js";
+import {
+  parseImageBase64,
+  resolveUploadFolder,
+  sanitizeUploadName,
+} from "../utils/imageUpload.js";
 import { requireAuth, requireRole } from "../middleware/auth.js";
 
 const router = Router();
+const UPLOAD_PURPOSES = new Set(["menu", "profile"]);
 
 router.post("/image", requireAuth, requireRole("vendor", "admin"), asyncHandler(async (req, res) => {
-  const { imageBase64, name } = req.body || {};
-  if (!imageBase64) throw new ApiError(400, "imageBase64 is required");
-  const key = process.env.IMGBB_API_KEY;
-  if (!key) throw new ApiError(500, "Image upload is not configured");
+  const { imageBase64, name, purpose } = req.body || {};
+  const uploadPurpose = purpose === undefined || purpose === "" ? "menu" : String(purpose);
+  if (!UPLOAD_PURPOSES.has(uploadPurpose)) {
+    throw new ApiError(400, "Invalid upload purpose");
+  }
 
-  // imageBase64 may be a data URL; strip prefix
-  const base64 = String(imageBase64).replace(/^data:image\/\w+;base64,/, "");
-  const form = new URLSearchParams();
-  form.append("key", key);
-  form.append("image", base64);
-  if (name) form.append("name", String(name).slice(0, 80));
+  const image = parseImageBase64(imageBase64);
+  const ownerId = String(req.user?._id || req.user?.id || "");
+  if (!ownerId) throw new ApiError(401, "Authentication required");
 
-  const response = await fetch("https://api.imgbb.com/1/upload", {
-    method: "POST",
-    body: form,
-  });
-  const data = await response.json();
-  if (!response.ok || !data?.success) {
-    throw new ApiError(502, data?.error?.message || "Image upload failed");
+  const cloudinary = getCloudinary();
+  if (!cloudinary) throw new ApiError(500, "Cloudinary image upload is not configured");
+
+  let result;
+  try {
+    result = await cloudinary.uploader.upload(image.dataUrl, {
+      folder: resolveUploadFolder(uploadPurpose, ownerId),
+      public_id: `${sanitizeUploadName(name)}-${randomUUID()}`,
+      resource_type: "image",
+      allowed_formats: ["jpg", "jpeg", "png", "webp", "gif"],
+      overwrite: false,
+      unique_filename: false,
+      use_filename: false,
+      timeout: 30000,
+    });
+  } catch (error) {
+    console.error("Cloudinary upload failed:", error?.message || "Unknown error");
+    throw new ApiError(502, "Cloudinary upload failed. Please try again.");
+  }
+
+  const url = result?.secure_url;
+  if (typeof url !== "string" || !url.startsWith("https://res.cloudinary.com/")) {
+    throw new ApiError(502, "Cloudinary did not return a secure image URL");
   }
 
   res.json({
     success: true,
-    url: data.data.display_url || data.data.url,
-    deleteUrl: data.data.delete_url || null,
+    url,
+    publicId: result.public_id,
+    provider: "cloudinary",
   });
 }));
 

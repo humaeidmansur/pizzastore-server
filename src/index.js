@@ -37,6 +37,8 @@ app.use(
 // Stripe webhook needs raw body - mount before json parser
 app.post("/api/payments/webhook", express.raw({ type: "application/json" }), stripeWebhookHandler);
 
+// Base64 image uploads need a larger body limit; keep other routes on the smaller global limit.
+app.use("/api/upload", express.json({ limit: "7mb" }), uploadRoutes);
 app.use(express.json({ limit: "2mb" }));
 
 app.get("/", (req, res) => {
@@ -49,7 +51,6 @@ app.use("/api/users", userRoutes);
 app.use("/api/vendor", vendorRoutes);
 app.use("/api/admin", adminRoutes);
 app.use("/api/payments", paymentRoutes);
-app.use("/api/upload", uploadRoutes);
 
 app.use((req, res) => {
   res.status(404).json({ success: false, message: "Route not found" });
