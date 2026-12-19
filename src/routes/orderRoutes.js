@@ -157,7 +157,8 @@ router.get("/:id", requireAuth, asyncHandler(async (req, res) => {
   if (!order) throw new ApiError(404, "Order not found");
   const uid = String(req.user._id);
   const role = req.user.role || "customer";
-  const allowed = role === "admin" || String(order.customerId) === uid || String(order.vendorId) === uid;
+  const ownsVendorOrder = idVariants(req.user._id).some((v) => String(v) === String(order.vendorId));
+  const allowed = role === "admin" || String(order.customerId) === uid || ownsVendorOrder;
   if (!allowed) throw new ApiError(403, "Access denied");
   res.json({ success: true, order: mapOrder(order) });
 }));
@@ -212,7 +213,8 @@ router.patch("/:id/status", requireAuth, requireRole("vendor"), asyncHandler(asy
   const db = getDB();
   const order = await db.collection("orders").findOne({ _id: new ObjectId(id) });
   if (!order) throw new ApiError(404, "Order not found");
-  if (String(order.vendorId) !== String(req.user._id)) throw new ApiError(403, "Access denied");
+  const ownsVendorOrder = idVariants(req.user._id).some((v) => String(v) === String(order.vendorId));
+  if (!ownsVendorOrder) throw new ApiError(403, "Access denied");
   if (status === "delivered") {
     if (order.status !== "accepted") throw new ApiError(400, "Only accepted orders can be marked delivered");
   } else {

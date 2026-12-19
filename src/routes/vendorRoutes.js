@@ -120,7 +120,8 @@ router.delete("/menu/:id", requireAuth, requireRole("vendor"), asyncHandler(asyn
   const db = getDB();
   const item = await db.collection("menuItems").findOne({ _id: new ObjectId(id) });
   if (!item) throw new ApiError(404, "Menu item not found");
-  if (String(item.vendorId) !== String(req.user._id)) throw new ApiError(403, "Access denied");
+  const ownsItem = idVariants(req.user._id).some((v) => String(v) === String(item.vendorId));
+  if (!ownsItem) throw new ApiError(403, "Access denied");
   await db.collection("menuItems").deleteOne({ _id: item._id });
   res.json({ success: true, message: "Menu item deleted" });
 }));
