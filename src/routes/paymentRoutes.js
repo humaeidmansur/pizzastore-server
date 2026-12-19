@@ -8,12 +8,6 @@ import { requireAuth, requireRole } from "../middleware/auth.js";
 
 const router = Router();
 
-function getStripe() {
-  const key = process.env.STRIPE_SECRET_KEY;
-  if (!key) throw new ApiError(500, "Stripe is not configured");
-  return new Stripe(key);
-}
-
 const PLAN = {
   name: "PizzaHub Vendor Premium",
   amount: 1999, // cents
@@ -21,12 +15,147 @@ const PLAN = {
   interval: "month",
 };
 
+const ACTIVE_SUBSCRIPTION_STATUSES = new Set(["active", "trialing", "past_due", "unpaid"]);
+const TERMINAL_SUBSCRIPTION_STATUSES = new Set(["canceled", "incomplete_expired"]);
+
+function getStripe() {
+  const key = process.env.STRIPE_SECRET_KEY;
+  if (!key) throw new ApiError(500, "Stripe is not configured");
+  return new Stripe(key);
+}
+
+function toObjectId(id) {
+  if (!id) return null;
+  if (id instanceof ObjectId) return id;
+  if (ObjectId.isValid(String(id))) return new ObjectId(String(id));
+  return id;
+}
+
+function periodEndIso(value) {
+  if (!value) return null;
+  if (value instanceof Date) return value.toISOString();
+  return value;
+}
+
+function stripeId(value) {
+  if (!value) return null;
+  return typeof value === "string" ? value : value.id || null;
+}
+
+function subscriptionPeriodEnd(subscription) {
+  // Newer Stripe API versions expose the period end on subscription items.
+  const itemEnds = (subscription.items?.data || [])
+    .map((item) => Number(item.current_period_end || 0))
+    .filter(Boolean);
+  const seconds = Number(subscription.current_period_end || Math.max(0, ...itemEnds));
+  return seconds ? new Date(seconds * 1000) : null;
+}
+
+async function findBlockingSubscription(stripe, user) {
+  if (user.stripeSubscriptionId) {
+    try {
+      const subscription = await stripe.subscriptions.retrieve(String(user.stripeSubscriptionId));
+      if (ACTIVE_SUBSCRIPTION_STATUSES.has(subscription.status)) {
+        return subscription;
+      }
+    } catch (error) {
+      if (error?.code !== "resource_missing") throw error;
+    }
+  }
+
+  if (user.stripeCustomerId) {
+    const subscriptions = await stripe.subscriptions.list({
+      customer: String(user.stripeCustomerId),
+      status: "all",
+      limit: 20,
+    });
+    return subscriptions.data.find((s) => ACTIVE_SUBSCRIPTION_STATUSES.has(s.status)) || null;
+  }
+
+  return null;
+}
+
+async function applyPremium(db, userId, { stripeCustomerId, stripeSubscriptionId, currentPeriodEnd = null } = {}) {
+  const _id = toObjectId(userId);
+  const existing = await db.collection("user").findOne({ _id });
+  await db.collection("user").updateOne(
+    { _id },
+    {
+      $set: {
+        role: "vendor",
+        vendorStatus: "premium",
+        subscriptionStatus: "active",
+        cancelAtPeriodEnd: false,
+        currentPeriodEnd,
+        premiumSince: existing?.premiumSince || new Date(),
+        ...(stripeCustomerId ? { stripeCustomerId } : {}),
+        ...(stripeSubscriptionId ? { stripeSubscriptionId } : {}),
+        updatedAt: new Date(),
+      },
+    }
+  );
+}
+
+/**
+ * Applies Stripe subscription state to exactly one current user record.
+ * Old subscription events cannot downgrade a vendor who has since resubscribed.
+ */
+async function syncSubscriptionState(db, subscription) {
+  const userId = subscription.metadata?.userId;
+  const query = userId ? { _id: toObjectId(userId) } : { stripeSubscriptionId: subscription.id };
+  const user = await db.collection("user").findOne(query);
+  if (!user) return null;
+  if (user.stripeSubscriptionId && String(user.stripeSubscriptionId) !== String(subscription.id)) return null;
+
+  const isPremium = ["active", "trialing"].includes(subscription.status);
+  const cancelAtPeriodEnd = Boolean(subscription.cancel_at_period_end);
+  const currentPeriodEnd = subscriptionPeriodEnd(subscription);
+  const isTerminal = TERMINAL_SUBSCRIPTION_STATUSES.has(subscription.status);
+
+  const updates = {
+    vendorStatus: isPremium ? "premium" : "free",
+    subscriptionStatus: isPremium
+      ? (cancelAtPeriodEnd ? "cancel_at_period_end" : subscription.status)
+      : subscription.status,
+    cancelAtPeriodEnd: isPremium ? cancelAtPeriodEnd : false,
+    currentPeriodEnd,
+    stripeCustomerId: stripeId(subscription.customer) || user.stripeCustomerId || null,
+    updatedAt: new Date(),
+  };
+  if (isPremium) updates.premiumSince = user.premiumSince || new Date();
+  if (isTerminal) updates.stripeSubscriptionId = null;
+  else updates.stripeSubscriptionId = subscription.id;
+
+  await db.collection("user").updateOne({ _id: user._id }, { $set: updates });
+  await db.collection("transactions").updateMany(
+    { stripeSubscriptionId: subscription.id },
+    {
+      $set: {
+        status: isPremium
+          ? (cancelAtPeriodEnd ? "cancel_at_period_end" : "paid")
+          : subscription.status,
+        updatedAt: new Date(),
+      },
+    }
+  );
+
+  return {
+    vendorStatus: updates.vendorStatus,
+    subscriptionStatus: updates.subscriptionStatus,
+    cancelAtPeriodEnd: updates.cancelAtPeriodEnd,
+    currentPeriodEnd: periodEndIso(currentPeriodEnd),
+  };
+}
+
 router.get("/config", requireAuth, requireRole("vendor"), asyncHandler(async (req, res) => {
   res.json({
     success: true,
     plan: { ...PLAN, priceLabel: "$19.99/month" },
     vendorStatus: req.user.vendorStatus || "free",
     subscriptionStatus: req.user.subscriptionStatus || "none",
+    cancelAtPeriodEnd: Boolean(req.user.cancelAtPeriodEnd),
+    currentPeriodEnd: periodEndIso(req.user.currentPeriodEnd),
+    hasSubscription: Boolean(req.user.stripeSubscriptionId),
   });
 }));
 
@@ -34,7 +163,13 @@ router.post("/create-checkout-session", requireAuth, requireRole("vendor"), asyn
   if ((req.user.vendorStatus || "free") === "premium") {
     throw new ApiError(400, "You already have an active Premium subscription");
   }
+
   const stripe = getStripe();
+  const blocking = await findBlockingSubscription(stripe, req.user);
+  if (blocking) {
+    throw new ApiError(400, "An active subscription already exists for this account");
+  }
+
   const clientUrl = process.env.CLIENT_URL || process.env.NEXT_PUBLIC_APP_URL || "http://localhost:3000";
   const db = getDB();
 
@@ -46,7 +181,10 @@ router.post("/create-checkout-session", requireAuth, requireRole("vendor"), asyn
       metadata: { userId: String(req.user._id), role: "vendor" },
     });
     customerId = customer.id;
-    await db.collection("user").updateOne({ _id: req.user._id }, { $set: { stripeCustomerId: customerId, updatedAt: new Date() } });
+    await db.collection("user").updateOne(
+      { _id: req.user._id },
+      { $set: { stripeCustomerId: customerId, updatedAt: new Date() } }
+    );
   }
 
   const session = await stripe.checkout.sessions.create({
@@ -72,7 +210,6 @@ router.post("/create-checkout-session", requireAuth, requireRole("vendor"), asyn
     subscription_data: { metadata: { userId: String(req.user._id), purpose: "vendor_premium" } },
   });
 
-  // record pending transaction
   await db.collection("transactions").insertOne({
     userId: req.user._id,
     type: "vendor_premium_subscription",
@@ -94,44 +231,100 @@ router.post("/confirm-session", requireAuth, requireRole("vendor"), asyncHandler
   const stripe = getStripe();
   const session = await stripe.checkout.sessions.retrieve(String(sessionId));
   if (session.metadata?.userId !== String(req.user._id)) throw new ApiError(403, "Access denied");
+  if (session.mode !== "subscription" || session.metadata?.purpose !== "vendor_premium") {
+    throw new ApiError(400, "Invalid checkout session");
+  }
   if (session.payment_status !== "paid") throw new ApiError(400, "Payment not completed");
+  if (
+    req.user.stripeCustomerId &&
+    session.customer &&
+    String(session.customer) !== String(req.user.stripeCustomerId)
+  ) {
+    throw new ApiError(403, "Access denied");
+  }
 
   const db = getDB();
+  let currentPeriodEnd = null;
+  if (session.subscription) {
+    try {
+      const subscription = await stripe.subscriptions.retrieve(String(session.subscription));
+      currentPeriodEnd = subscriptionPeriodEnd(subscription);
+    } catch (error) {
+      console.error("Unable to read subscription period:", error?.message || "Unknown error");
+    }
+  }
+  const customerId = stripeId(session.customer);
+  const subscriptionId = stripeId(session.subscription);
   await applyPremium(db, req.user._id, {
-    stripeCustomerId: session.customer,
-    stripeSubscriptionId: session.subscription,
+    stripeCustomerId: customerId,
+    stripeSubscriptionId: subscriptionId,
+    currentPeriodEnd,
   });
   await db.collection("transactions").updateOne(
     { stripeSessionId: session.id },
-    { $set: { status: "paid", stripeSubscriptionId: session.subscription || null, updatedAt: new Date() } }
+    { $set: { status: "paid", stripeSubscriptionId: subscriptionId, updatedAt: new Date() } }
   );
   res.json({ success: true, message: "Premium subscription activated" });
 }));
 
-async function applyPremium(db, userId, { stripeCustomerId, stripeSubscriptionId } = {}) {
-  const _id = typeof userId === "string" ? new ObjectId(userId) : userId;
-  await db.collection("user").updateOne(
-    { _id },
-    {
-      $set: {
-        role: "vendor",
-        vendorStatus: "premium",
-        subscriptionStatus: "active",
-        premiumSince: new Date(),
-        ...(stripeCustomerId ? { stripeCustomerId } : {}),
-        ...(stripeSubscriptionId ? { stripeSubscriptionId } : {}),
-        updatedAt: new Date(),
-      },
-    }
-  );
-}
+router.post("/cancel-subscription", requireAuth, requireRole("vendor"), asyncHandler(async (req, res) => {
+  const rawMode = req.body?.mode;
+  const mode = rawMode === undefined || rawMode === "" ? "period_end" : String(rawMode);
+  if (!["period_end", "immediate"].includes(mode)) throw new ApiError(400, "Invalid cancellation mode");
+  if (!req.user.stripeSubscriptionId) throw new ApiError(400, "No active Premium subscription found");
 
-async function removePremiumBySubscription(db, stripeSubscriptionId) {
-  await db.collection("user").updateMany(
-    { stripeSubscriptionId },
-    { $set: { vendorStatus: "free", subscriptionStatus: "canceled", updatedAt: new Date() } }
-  );
-}
+  const stripe = getStripe();
+  const db = getDB();
+  let subscription;
+  try {
+    subscription = await stripe.subscriptions.retrieve(String(req.user.stripeSubscriptionId));
+  } catch (error) {
+    if (error?.code === "resource_missing") {
+      await db.collection("user").updateOne(
+        { _id: req.user._id },
+        {
+          $set: {
+            vendorStatus: "free",
+            subscriptionStatus: "canceled",
+            stripeSubscriptionId: null,
+            cancelAtPeriodEnd: false,
+            updatedAt: new Date(),
+          },
+        }
+      );
+      throw new ApiError(400, "No active Premium subscription found");
+    }
+    throw error;
+  }
+
+  const belongsToVendor =
+    subscription.metadata?.userId === String(req.user._id) ||
+    (req.user.stripeCustomerId && stripeId(subscription.customer) === String(req.user.stripeCustomerId));
+  if (!belongsToVendor) throw new ApiError(403, "Access denied");
+
+  if (TERMINAL_SUBSCRIPTION_STATUSES.has(subscription.status)) {
+    const state = await syncSubscriptionState(db, subscription);
+    res.json({ success: true, message: "Premium subscription is already cancelled.", ...state });
+    return;
+  }
+
+  if (mode === "period_end") {
+    if (!subscription.cancel_at_period_end) {
+      subscription = await stripe.subscriptions.update(subscription.id, { cancel_at_period_end: true });
+    }
+  } else {
+    subscription = await stripe.subscriptions.cancel(subscription.id);
+  }
+
+  const state = await syncSubscriptionState(db, subscription);
+  res.json({
+    success: true,
+    message: mode === "period_end"
+      ? "Premium will remain active until the end of the current billing period."
+      : "Premium subscription cancelled immediately.",
+    ...state,
+  });
+}));
 
 export async function stripeWebhookHandler(req, res) {
   const stripe = getStripe();
@@ -152,38 +345,46 @@ export async function stripeWebhookHandler(req, res) {
     switch (event.type) {
       case "checkout.session.completed": {
         const session = event.data.object;
-        if (session.mode === "subscription" && session.metadata?.userId) {
+        if (
+          session.mode === "subscription" &&
+          session.metadata?.purpose === "vendor_premium" &&
+          session.metadata?.userId
+        ) {
+          let currentPeriodEnd = null;
+          if (session.subscription) {
+            try {
+              const subscription = await stripe.subscriptions.retrieve(String(session.subscription));
+              currentPeriodEnd = subscriptionPeriodEnd(subscription);
+            } catch (error) {
+              console.error("Unable to read subscription period:", error?.message || "Unknown error");
+            }
+          }
+          const customerId = stripeId(session.customer);
+          const subscriptionId = stripeId(session.subscription);
           await applyPremium(db, session.metadata.userId, {
-            stripeCustomerId: session.customer,
-            stripeSubscriptionId: session.subscription,
+            stripeCustomerId: customerId,
+            stripeSubscriptionId: subscriptionId,
+            currentPeriodEnd,
           });
           await db.collection("transactions").updateOne(
             { stripeSessionId: session.id },
-            { $set: { status: "paid", stripeSubscriptionId: session.subscription || null, updatedAt: new Date() } },
+            { $set: { status: "paid", stripeSubscriptionId: subscriptionId, updatedAt: new Date() } },
             { upsert: false }
           );
         }
         break;
       }
+      case "customer.subscription.created":
       case "customer.subscription.deleted":
       case "customer.subscription.updated": {
-        const sub = event.data.object;
-        if (["canceled", "unpaid", "past_due", "incomplete_expired"].includes(sub.status)) {
-          await removePremiumBySubscription(db, sub.id);
-          await db.collection("transactions").updateMany(
-            { stripeSubscriptionId: sub.id },
-            { $set: { status: sub.status, updatedAt: new Date() } }
-          );
-        } else if (sub.status === "active" && sub.metadata?.userId) {
-          await applyPremium(db, sub.metadata.userId, { stripeSubscriptionId: sub.id, stripeCustomerId: sub.customer });
-        }
+        await syncSubscriptionState(db, event.data.object);
         break;
       }
       default:
         break;
     }
   } catch (err) {
-    console.error("Webhook handler error:", err);
+    console.error("Webhook handler error:", err.message || err);
     return res.status(500).send("Webhook handler failed");
   }
 
@@ -191,4 +392,3 @@ export async function stripeWebhookHandler(req, res) {
 }
 
 export default router;
-

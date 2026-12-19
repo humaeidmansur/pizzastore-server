@@ -28,6 +28,7 @@ function mapOrder(o) {
     deliveryAddress: o.deliveryAddress,
     phone: o.phone,
     note: o.note || "",
+    customerHiddenAt: o.customerHiddenAt || null,
     createdAt: o.createdAt,
     updatedAt: o.updatedAt,
   };
@@ -108,6 +109,7 @@ router.post("/", requireAuth, requireCustomerBuyer, requireRole("customer"), asy
     deliveryAddress: String(deliveryAddress).trim(),
     phone: String(phone).trim(),
     note: note ? String(note).trim().slice(0, 300) : "",
+    customerHiddenAt: null,
     createdAt: now,
     updatedAt: now,
   };
@@ -115,10 +117,14 @@ router.post("/", requireAuth, requireCustomerBuyer, requireRole("customer"), asy
   res.status(201).json({ success: true, order: mapOrder({ ...doc, _id: result.insertedId }) });
 }));
 
-// Customer: my orders
+// Customer: my orders. Hidden orders are customer-specific view state only;
+// vendor and admin queries intentionally ignore this field.
 router.get("/my", requireAuth, requireRole("customer"), asyncHandler(async (req, res) => {
   const db = getDB();
-  const orders = await db.collection("orders").find({ customerId: req.user._id }).sort({ createdAt: -1 }).toArray();
+  const includeHidden = ["1", "true", "yes"].includes(String(req.query.includeHidden || "").toLowerCase());
+  const query = { customerId: req.user._id };
+  if (!includeHidden) query.customerHiddenAt = null;
+  const orders = await db.collection("orders").find(query).sort({ createdAt: -1 }).toArray();
   res.json({ success: true, orders: orders.map(mapOrder) });
 }));
 
@@ -166,6 +172,32 @@ router.patch("/:id/cancel", requireAuth, requireRole("customer"), asyncHandler(a
   if (String(order.customerId) !== String(req.user._id)) throw new ApiError(403, "Access denied");
   if (order.status !== "pending") throw new ApiError(400, "Only pending orders can be cancelled");
   await db.collection("orders").updateOne({ _id: order._id }, { $set: { status: "cancelled", updatedAt: new Date() } });
+  const updated = await db.collection("orders").findOne({ _id: order._id });
+  res.json({ success: true, order: mapOrder(updated) });
+}));
+
+// Customer: hide/restore an order from their own history without deleting the
+// financial record. Only terminal orders may be hidden.
+router.patch("/:id/visibility", requireAuth, requireRole("customer"), asyncHandler(async (req, res) => {
+  const { id } = req.params;
+  const { hidden } = req.body || {};
+  if (!isValidObjectId(id)) throw new ApiError(400, "Invalid order ID");
+  if (typeof hidden !== "boolean") throw new ApiError(400, "hidden must be a boolean");
+
+  const db = getDB();
+  const order = await db.collection("orders").findOne({ _id: new ObjectId(id) });
+  if (!order) throw new ApiError(404, "Order not found");
+  if (String(order.customerId) !== String(req.user._id)) throw new ApiError(403, "Access denied");
+  if (hidden && !["cancelled", "delivered"].includes(order.status)) {
+    throw new ApiError(400, "Only cancelled or delivered orders can be hidden");
+  }
+
+  await db.collection("orders").updateOne(
+    { _id: order._id },
+    hidden
+      ? { $set: { customerHiddenAt: new Date() } }
+      : { $unset: { customerHiddenAt: "" } }
+  );
   const updated = await db.collection("orders").findOne({ _id: order._id });
   res.json({ success: true, order: mapOrder(updated) });
 }));
