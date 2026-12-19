@@ -53,10 +53,18 @@ router.post("/", requireAuth, requireRole("customer"), asyncHandler(async (req, 
   const menuDocs = await db.collection("menuItems").find({ _id: { $in: ids }, status: "approved", isActive: true }).toArray();
   if (menuDocs.length !== ids.length) throw new ApiError(400, "One or more menu items are unavailable");
 
-  // single-vendor order for simplicity/clarity
+  // Single-vendor order. Ownership always comes from the menu items, never from the request body.
   const vendorIds = [...new Set(menuDocs.map((m) => String(m.vendorId)))];
   if (vendorIds.length !== 1) throw new ApiError(400, "All items in an order must be from the same vendor");
-  const vendorId = menuDocs[0].vendorId;
+
+  // Resolve the menu owner to a real vendor account so an order can never be saved
+  // for an orphaned/stale ID that no vendor dashboard can query.
+  const vendor = await db.collection("user").findOne({
+    _id: { $in: idVariants(menuDocs[0].vendorId) },
+    role: "vendor",
+  });
+  if (!vendor) throw new ApiError(400, "One or more menu items are unavailable");
+  const vendorId = vendor._id;
 
   // Vendors cannot order their own products
   if (String(vendorId) === String(req.user._id)) {
@@ -76,7 +84,6 @@ router.post("/", requireAuth, requireRole("customer"), asyncHandler(async (req, 
   });
   const totalAmount = Number(orderItems.reduce((sum, i) => sum + i.price * i.quantity, 0).toFixed(2));
 
-  const vendor = await db.collection("user").findOne({ _id: vendorId });
   const now = new Date();
   const doc = {
     customerId: req.user._id,

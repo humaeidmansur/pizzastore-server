@@ -50,15 +50,40 @@ function extractToken(req) {
   return null;
 }
 
+function redactToken(token = "") {
+  if (!token) return "none";
+  return `redacted(len=${token.length})`;
+}
+
 export async function requireAuth(req, res, next) {
   try {
     const token = extractToken(req);
-    if (!token) throw new ApiError(401, "Authentication required");
+    if (!token) {
+      const hasCookie = Boolean(req.headers.cookie);
+      const hasAuth = Boolean(req.headers.authorization);
+      console.warn("[auth] missing session token", {
+        path: req.originalUrl,
+        method: req.method,
+        hasCookie,
+        hasAuth,
+        origin: req.headers.origin || null,
+        host: req.headers.host || null,
+      });
+      throw new ApiError(401, "Authentication required");
+    }
 
     const { getDB } = await import("../config/db.js");
     const db = getDB();
     const session = await db.collection("session").findOne({ token });
-    if (!session) throw new ApiError(401, "Invalid or expired session");
+    if (!session) {
+      console.warn("[auth] session token not found", {
+        path: req.originalUrl,
+        method: req.method,
+        token: redactToken(token),
+        db: db.databaseName,
+      });
+      throw new ApiError(401, "Invalid or expired session");
+    }
     if (session.expiresAt && new Date(session.expiresAt) < new Date()) {
       throw new ApiError(401, "Session expired");
     }
@@ -83,3 +108,4 @@ export function requireRole(...roles) {
     next();
   };
 }
+
