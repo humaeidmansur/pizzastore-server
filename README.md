@@ -1,4 +1,4 @@
-﻿# PizzaHub Server (Assignment 9)
+# PizzaHub Server (Assignment 9)
 
 Express + MongoDB Atlas backend for PizzaHub.
 
@@ -27,6 +27,8 @@ Server default: http://localhost:8000
 pm run dev - start with nodemon
 - 
 pm start - start with node
+- 
+pm run admin:create - create the first admin account (one-time, server-side only)
 
 ## Environment Variables
 See .env.example.
@@ -36,6 +38,8 @@ See .env.example.
 - BETTER_AUTH_SECRET - secret used for auth verification
 - CLOUDINARY_CLOUD_NAME / CLOUDINARY_API_KEY / CLOUDINARY_API_SECRET - Cloudinary uploads (server-only secrets)
 - STRIPE_SECRET_KEY / STRIPE_WEBHOOK_SECRET / STRIPE_PREMIUM_PRICE_ID - Stripe subscription
+- ADMIN_NAME / ADMIN_EMAIL / ADMIN_PASSWORD - one-time bootstrap input for 
+pm run admin:create (do not expose publicly)
 
 ## Main API Routes
 - GET / health/welcome
@@ -46,6 +50,23 @@ See .env.example.
 - GET /api/users/me, PATCH /api/users/me
 - POST /api/upload/image (purpose "menu": vendor/admin; purpose "profile": any authenticated user)
 - GET /api/payments/config, POST /api/payments/create-checkout-session, POST /api/payments/confirm-session, POST /api/payments/cancel-subscription (mode: period_end | immediate), POST /api/payments/webhook
+
+## One-time Admin Bootstrap
+Use this only when you intentionally want to create the first platform admin. It does **not** create a public endpoint and does **not** allow role escalation.
+
+1. In server/.env (or your deployment secret manager), set:
+   - ADMIN_NAME`r
+   - ADMIN_EMAIL`r
+   - ADMIN_PASSWORD (minimum 8 characters)
+2. Ensure MONGODB_URI and DB_NAME point to the target database.
+3. Run from server/:
+   `ash
+   npm run admin:create
+   ``r
+4. The script creates an admin user only when no admin exists and the email is not already used. Passwords are hashed with Better Auth-compatible scrypt (salt:hex).
+5. Remove/rotate the bootstrap env vars after use.
+
+**Do not run this against production without explicit confirmation of the target environment and credentials.**
 
 ## Notes
 - Stripe webhook route uses raw body and must receive Stripe-signed events.

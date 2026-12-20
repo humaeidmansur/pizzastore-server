@@ -14,6 +14,12 @@ function parseCookies(header = "") {
   return out;
 }
 
+function isDisabledAccount(user) {
+  if (!user) return false;
+  if (user.accountStatus === "disabled") return true;
+  return user.isActive === false;
+}
+
 function extractToken(req) {
   const header = req.headers.authorization || "";
   if (header.startsWith("Bearer ")) return header.slice(7).trim();
@@ -90,6 +96,7 @@ export async function requireAuth(req, res, next) {
 
     const user = await getUserById(session.userId);
     if (!user) throw new ApiError(401, "User not found");
+    if (isDisabledAccount(user)) throw new ApiError(403, "Your account has been disabled. Please contact support.");
 
     req.user = user;
     req.session = session;

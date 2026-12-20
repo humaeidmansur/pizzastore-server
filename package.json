@@ -4,7 +4,8 @@
   "type": "module",
   "scripts": {
     "dev": "nodemon src/index.js",
-    "start": "node src/index.js"
+    "start": "node src/index.js",
+    "admin:create": "node src/scripts/create-admin.mjs"
   },
   "dependencies": {
     "bcryptjs": "^3.0.3",
